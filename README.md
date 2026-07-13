@@ -1,119 +1,244 @@
-# ⚡ React Performance Optimization & Code Splitting Lab
+# POptimizationCodeSplitting- — React Performance Optimization & Code Splitting Lab
 
-An educational e-commerce app built **twice**: once deliberately slow, once optimized — with a live metrics panel proving the difference. Toggle between 🐢 **Unoptimized** and ⚡ **Optimized** modes and watch render counts, computation timings, and network requests change in real time.
+An e-commerce app built **twice** — once deliberately slow, once optimized — with a live metrics panel proving the difference in your own browser: render counts, computation timings, network requests, and Core Web Vitals, side by side.
 
-```bash
-npm install
-npm run dev        # development (StrictMode doubles render counts on purpose)
-npm run build      # see the code-split chunks in the output
-npm run preview    # production build — true render counts, real chunk loading
+![React](https://img.shields.io/badge/React-18.3-61DAFB?logo=react&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.6%20strict-3178C6?logo=typescript&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-5-646CFF?logo=vite&logoColor=white)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue)
+![web-vitals](https://img.shields.io/badge/web--vitals-4.2-success)
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Mental Model](#mental-model)
+- [Repository Structure](#repository-structure)
+- [Core Concepts](#core-concepts)
+  - [1. `React.memo`: when it helps, when it doesn't](#1-reactmemo-when-it-helps-when-it-doesnt)
+  - [2. `useMemo` vs. `useCallback`](#2-usememo-vs-usecallback)
+  - [3. Code splitting with `React.lazy`](#3-code-splitting-with-reactlazy)
+  - [4. Lazy-mounting with `IntersectionObserver`](#4-lazy-mounting-with-intersectionobserver)
+  - [5. Virtual scrolling](#5-virtual-scrolling)
+  - [6. Debouncing and request cancellation](#6-debouncing-and-request-cancellation)
+  - [7. Measuring: render counts and Core Web Vitals](#7-measuring-render-counts-and-core-web-vitals)
+- [Measured Results](#measured-results)
+- [Common Pitfalls](#common-pitfalls)
+- [Getting Started](#getting-started)
+- [Where This Fits in Modern React](#where-this-fits-in-modern-react)
+- [Self-Check Questions](#self-check-questions)
+- [Further Reading / Related Repos](#further-reading--related-repos)
+- [License](#license)
+
+## Overview
+
+Every technique in this lab answers the same question from a different angle: **how much work does the browser do that the user never asked for?** The app renders a small e-commerce catalog in two parallel implementations — `src/unoptimized/` and `src/optimized/` — toggled live via `PerfModeContext`, so a `ProductGrid`, a `ReviewList`, and a `SearchBar` each exist as a "everything anti-pattern" version and a fixed version behind the same UI. A `MetricsSidebar` (built on `useSyncExternalStore` over a shared `renderStore`) counts renders live, so the cost of each anti-pattern — and the effect of each fix — is visible, not asserted.
+
+The five techniques covered: `React.memo` / `useMemo` / `useCallback` (skip unnecessary work), route-level code splitting via `React.lazy` + `Suspense` (ship less JavaScript upfront), `IntersectionObserver`-driven lazy mounting (defer offscreen work entirely), manual virtual scrolling (bound DOM node count independent of data size), and debounce + cancellation (bound network request count and eliminate race conditions).
+
+## Mental Model
+
+The app's initial bundle should only pay for the first screen. Everything else — other tabs, heavy widgets, offscreen images — is a **boundary**: a `React.lazy` import for code, an `IntersectionObserver` sentinel for mounting, a memoized subtree for re-render skipping. `App.tsx` draws these boundaries explicitly with one `lazy()` call per tab:
+
+```mermaid
+flowchart TB
+    Entry["index.html\n+ index-*.js\n(React + shell, 147.78 kB / gzip 48 kB)"]
+
+    Entry --> Tabs{"Tab navigation\n<Suspense fallback=...>"}
+
+    Tabs -->|"first visit"| Products["ProductsSection chunk\n4.68 kB gzip 1.67 kB"]
+    Tabs -->|"first visit"| Reviews["ReviewsSection chunk\n3.88 kB gzip 1.77 kB"]
+    Tabs -->|"first visit"| Search["SearchSection chunk\n2.47 kB gzip 0.94 kB"]
+    Tabs -->|"first visit"| Playground["PlaygroundSection chunk\n3.33 kB gzip 1.28 kB"]
+    Tabs -->|"first visit"| Metrics["MetricsSection chunk\n9.59 kB gzip 3.78 kB\nincludes web-vitals lib"]
+
+    Reviews --> Scroll{"IntersectionObserver\nsentinel scrolled into view"}
+    Scroll -->|"only then"| Chart["HeavyChart chunk\n1.17 kB gzip 0.71 kB\ndownloads on scroll, not tab open"]
+
+    Products --> Memo["React.memo(ProductCard)\nuseMemo(dealScores)\nuseCallback(onAddToCart)\nskips 400-card re-render cascades"]
+    Reviews --> Virtual["Windowed list\n10,000 rows of data\n~16 DOM rows mounted"]
+    Search --> Debounce["useDebouncedValue + cancellation\n13 keystrokes -> 1-2 requests"]
+
+    style Entry fill:#22c55e,stroke:#333,color:#000
+    style Chart fill:#3b82f6,stroke:#333,color:#fff
+    style Scroll fill:#f97316,stroke:#333,color:#000
 ```
 
-## What's inside
+Two independent axes are at play, and this lab keeps them visually separate: **code splitting** decides what JavaScript is downloaded and when (network/bundle axis), while **memoization and virtualization** decide what already-downloaded code actually re-renders or mounts DOM for (CPU/DOM axis). Fixing one without the other leaves half the win on the table.
 
-| Tab | Unoptimized (🐢) | Optimized (⚡) |
-|---|---|---|
-| 🛒 Products | 400 products, expensive score recomputed on **every keystroke**, no memo, inline callbacks, eager images | `useMemo` caches scores, `React.memo` + `useCallback` skip card re-renders, `IntersectionObserver` lazy images |
-| 💬 Reviews | **10,000 DOM rows** mounted at once | Virtual scrolling: ~16 DOM rows, same scrollbar |
-| 🔍 Search | One API request **per keystroke**, race conditions possible | Debounced 300ms + stale-response cancellation |
-| 🎛 Playground | — | Toggle `React.memo` / `useCallback` / `useMemo` independently and watch render badges |
-| 📊 Metrics | — | Live Core Web Vitals, navigation timing, profiler guide |
-
-Folder structure:
+## Repository Structure
 
 ```
-src/
-├── unoptimized/   ❌ ProductGrid, ReviewList, SearchBar — every anti-pattern, annotated
-├── optimized/     ✅ ProductGrid, VirtualReviewList, SearchBar, LazyImage, HeavyChart
-├── monitoring/    📊 renderStore, useRenderCount, MetricsSidebar, WebVitalsPanel
-├── sections/      🗂 One lazy-loaded chunk per tab (route-level code splitting)
-├── utils/         🔧 debounce/throttle, expensive computation, timing helpers
-└── data/          📦 Deterministic fake catalog (400 products, 10,000 reviews)
+POptimizationCodeSplitting-/
+├── index.html                       Vite entry
+├── vite.config.js / tsconfig.json
+├── PERFORMANCE_CHEATSHEET.md        fast reference: patterns, pitfalls, self-audit steps
+└── src/
+    ├── App.tsx                      tab shell; one React.lazy() per section = one chunk per tab
+    ├── main.tsx                     createRoot bootstrap
+    ├── PerfModeContext.tsx           slow/fast mode toggle consumed by unoptimized vs optimized panels
+    ├── unoptimized/                  every anti-pattern, annotated inline
+    │   ├── ProductGrid.tsx           no memo, inline callbacks, scores recomputed every keystroke
+    │   ├── ReviewList.tsx            all 10,000 review rows mounted at once
+    │   └── SearchBar.tsx             one request fired per keystroke, no cancellation
+    ├── optimized/                    the fixed counterpart to each file above
+    │   ├── ProductGrid.tsx           useMemo scores + React.memo cards + useCallback handler
+    │   ├── VirtualReviewList.tsx     windowed rendering: ~16 DOM rows for 10,000 items
+    │   ├── SearchBar.tsx             useDebouncedValue(300ms) + stale-response cancellation
+    │   ├── LazyImage.tsx             IntersectionObserver-gated <img>, CLS-safe placeholder
+    │   ├── useIntersection.ts        one-shot "has this element been seen?" hook
+    │   └── HeavyChart.tsx            its own lazy chunk, mounted only when scrolled into view
+    ├── sections/                     one lazy-loaded chunk per tab (route-level code splitting)
+    │   ├── ProductsSection.tsx / ReviewsSection.tsx / SearchSection.tsx
+    │   ├── PlaygroundSection.tsx     toggle memo/useCallback/useMemo independently, watch badges
+    │   ├── MetricsSection.tsx        Core Web Vitals + navigation timing
+    │   └── filters.ts
+    ├── monitoring/                   the instrumentation layer, not part of the "product"
+    │   ├── renderStore.ts            external store of render counts, read via useSyncExternalStore
+    │   ├── useRenderCount.ts / RenderBadge.tsx
+    │   ├── MetricsSidebar.tsx / WebVitalsPanel.tsx
+    ├── utils/
+    │   ├── debounce.ts               debounce/throttle implementations
+    │   └── expensive.ts              deterministic CPU-burn helper (simulates the "deal score")
+    └── data/
+        ├── products.ts               400-item deterministic fake catalog
+        └── reviews.ts                10,000-item deterministic fake review set
 ```
 
----
+## Core Concepts
 
-## 1. `React.memo`: when it helps, when it doesn't
+### 1. `React.memo`: when it helps, when it doesn't
 
-By default, **when a component re-renders, all of its children re-render** — regardless of whether their props changed. `React.memo` wraps a component with a shallow prop comparison: same props (by reference) → skip the render.
+By default, when a component re-renders, **every child re-renders too**, regardless of whether its props changed. `src/optimized/ProductGrid.tsx` wraps the expensive card in `memo`:
 
 ```tsx
-const ProductCard = memo(function ProductCard({ product, onAddToCart }: CardProps) { ... });
+// src/optimized/ProductGrid.tsx
+const ProductCard = memo(function ProductCard({ product, onAddToCart }: CardProps) {
+  const renders = useRenderCount('Fast ProductCard');
+  return (
+    <article className="product-card">
+      <LazyImage src={product.image} alt={product.name} width={160} height={100} />
+      {/* ... */}
+      <RenderBadge count={renders} />
+    </article>
+  );
+});
 ```
 
-**It helps when:** the child is expensive (big subtree, heavy computation), it receives the same props most of the time, and there are many instances (our 400 cards).
+It helps because the child is comparatively expensive, receives stable props most of the time, and there are 400 instances of it. It does **not** help when props change every render anyway — inline functions and object/array literals are new references every time, which is the single most common way `memo` is silently defeated (the `PlaygroundSection` toggle for this exists specifically to make the failure visible: memo ON + `useCallback` OFF and the child re-renders exactly as if `memo` weren't there).
 
-**It does NOT help when:**
-- Props change on every render anyway — especially **inline functions and object/array literals**, which are new references every time. This is the #1 memo killer (prove it in the 🎛 Playground: memo ON + useCallback OFF = child still re-renders).
-- The component is cheap. The comparison itself has a cost; memoizing a `<li>` is noise.
-- The component re-renders because its **own state or context** changed — memo only guards against parent-driven renders.
+### 2. `useMemo` vs. `useCallback`
 
-## 2. `useMemo` vs. `useCallback`
+Both cache something across renders, keyed by a dependency array — `useMemo` caches a **value**, `useCallback` caches a **function** (`useCallback(fn, deps)` is definitionally `useMemo(() => fn, deps)`). The grid uses both, for two different reasons:
 
-Both cache something across renders, keyed by a dependency array:
+```tsx
+// src/optimized/ProductGrid.tsx (scores depend only on static catalog data)
+const scored = useMemo(() => PRODUCTS.map((p) => ({ ...p, dealScore: expensiveDealScore(p) })), []);
+```
 
-- **`useMemo(fn, deps)`** caches the **return value** of `fn`. Use it for expensive computations (our 400 deal scores: ~1–3 s recomputed per keystroke in 🐢 mode vs. paid once in ⚡ mode) and for **stabilizing object/array identities** passed to memoized children.
-- **`useCallback(fn, deps)`** caches the **function itself** (`useCallback(fn, deps)` ≡ `useMemo(() => fn, deps)`). Use it for handlers passed to memoized children or used in effect dependency arrays.
+`useMemo` here caches the *return value* of a ~1–3 second computation across 400 products so it runs once instead of on every keystroke. `useCallback` on `onAddToCart` caches the *function identity* so it stays stable across renders — the load-bearing prerequisite for `memo(ProductCard)` to actually skip re-renders. Neither is free: each holds a cached value/closure and runs a dependency comparison every render, so both should be applied where the metrics panel shows a real problem, not by reflex.
 
-Rule of thumb: `useMemo` for *data*, `useCallback` for *functions*. Neither is free — each holds memory and runs a deps comparison per render. Apply them where the metrics panel shows a problem, not by reflex.
+### 3. Code splitting with `React.lazy`
 
-Tip: the functional setState form (`setCart(c => [...c, id])`) lets a callback have an **empty deps array** — stable identity forever, no stale closure.
+`App.tsx` is where the code-splitting boundary is drawn — one line per tab:
 
-## 3. Code splitting with dynamic imports
+```tsx
+// src/App.tsx
+const ProductsSection = lazy(() => import('./sections/ProductsSection'));
+const ReviewsSection = lazy(() => import('./sections/ReviewsSection'));
+const SearchSection = lazy(() => import('./sections/SearchSection'));
+const PlaygroundSection = lazy(() => import('./sections/PlaygroundSection'));
+const MetricsSection = lazy(() => import('./sections/MetricsSection'));
+```
 
-Every `React.lazy(() => import('./sections/ProductsSection'))` becomes its own file at build time. Real output of `npm run build` for this project:
+Real `npm run build` output for this project:
 
 ```
 dist/assets/index-*.js              147.78 kB │ gzip: 48.00 kB   ← initial bundle (React + shell)
-dist/assets/ProductsSection-*.js      4.68 kB │ gzip:  1.67 kB   ← loads on first visit to Products
-dist/assets/ReviewsSection-*.js       3.88 kB │ gzip:  1.77 kB   ← loads on first visit to Reviews
+dist/assets/ProductsSection-*.js      4.68 kB │ gzip:  1.67 kB
+dist/assets/ReviewsSection-*.js       3.88 kB │ gzip:  1.77 kB
 dist/assets/PlaygroundSection-*.js    3.33 kB │ gzip:  1.28 kB
 dist/assets/SearchSection-*.js        2.47 kB │ gzip:  0.94 kB
-dist/assets/MetricsSection-*.js       9.59 kB │ gzip:  3.78 kB   ← includes web-vitals library
+dist/assets/MetricsSection-*.js       9.59 kB │ gzip:  3.78 kB   ← includes web-vitals
 dist/assets/HeavyChart-*.js           1.17 kB │ gzip:  0.71 kB   ← loads only when scrolled into view
 ```
 
-Users who never open the Metrics tab never download `web-vitals`. In real apps the savings are dramatic: admin panels, chart libraries, rich-text editors, and PDF generators routinely add 100–500 kB each — split them and the initial load only pays for the first screen.
+A user who never opens the Metrics tab never downloads `web-vitals`. In production codebases the same trick applied to admin panels, rich-text editors, or charting libraries routinely removes 100–500 kB from the path every user pays for.
 
-## 4. Lazy loading with `React.lazy` + `Suspense`
+### 4. Lazy-mounting with `IntersectionObserver`
 
-```tsx
-const HeavyChart = lazy(() => import('./optimized/HeavyChart')); // must be a default export
+Code splitting decides *when JS downloads*; `src/optimized/useIntersection.ts` decides *when a component mounts at all*, which is a separate and often larger win:
 
-<Suspense fallback={<Spinner />}>
-  <HeavyChart />
-</Suspense>
+```ts
+// src/optimized/useIntersection.ts
+export function useIntersection<T extends Element>(ref: RefObject<T>, rootMargin = '200px'): boolean {
+  const [isVisible, setIsVisible] = useState(false);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element || isVisible) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        setIsVisible(true);
+        observer.disconnect(); // one-shot: don't unmount/remount on scroll-back
+      }
+    }, { rootMargin });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [ref, rootMargin, isVisible]);
+  return isVisible;
+}
 ```
 
-`lazy` splits the **code**; `Suspense` handles the loading gap. This lab layers a third level on top: the chart isn't even *mounted* until an `IntersectionObserver` sentinel scrolls into view — so the chunk downloads on scroll, not on tab open. Watch the Network tab in the 💬 Reviews tab.
+`LazyImage.tsx` uses it to gate an `<img src>` swap (with `width`/`height` always set, so the layout doesn't shift and inflate CLS — a classic lazy-loading regression). `HeavyChart.tsx` in `ReviewsSection` goes one step further and is never even *mounted* until its sentinel intersects, meaning its whole chunk (downloaded via `React.lazy`) is deferred to the moment the user scrolls near it — combining both axes of the mental model above.
 
-## 5. Virtual scrolling for large lists
+### 5. Virtual scrolling
 
-Rendering 10,000 rows costs layout, paint, and memory for 10,000 DOM nodes — while the viewport fits ~8. The windowing trick (`src/optimized/VirtualReviewList.tsx`):
+Rendering 10,000 DOM rows costs layout, paint, and memory for nodes the viewport can't show. `VirtualReviewList.tsx` implements a minimal fixed-row-height windower:
 
-1. An inner spacer div gets the full virtual height (`items × rowHeight`) so the scrollbar is honest.
-2. On scroll, compute `startIndex = floor(scrollTop / rowHeight)`.
-3. Mount only the visible slice (+ a few overscan rows), absolutely positioned at their virtual offsets.
+```tsx
+// src/optimized/VirtualReviewList.tsx
+const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+const visibleCount = Math.ceil(VIEWPORT_HEIGHT / ROW_HEIGHT) + OVERSCAN * 2;
+const endIndex = Math.min(REVIEWS.length, startIndex + visibleCount);
+const slice = REVIEWS.slice(startIndex, endIndex);
+```
 
-Result in this lab: **16 DOM rows instead of 10,000**, instant mount instead of a multi-second freeze. Production: use `@tanstack/react-virtual` or `react-window` — same idea plus variable heights.
+An inner spacer div is sized to `REVIEWS.length * ROW_HEIGHT` so the scrollbar reports the true, full-length range; only the visible slice (plus overscan) is mounted, absolutely positioned at its virtual offset. Result: **~16 DOM rows instead of 10,000**. Production code should reach for `@tanstack/react-virtual` or `react-window` (variable row heights, horizontal mode) — the mechanism here is the same idea made fully visible.
 
-## 6. Debouncing / throttling
+### 6. Debouncing and request cancellation
 
-- **Debounce** = wait until the user *stops*; fire once. For search-as-you-type. Our demo: typing a 13-character query fires **13 requests** without debounce vs. **1–2** with a 300 ms debounce.
-- **Throttle** = fire at most every N ms *while* it continues. For scroll/resize handlers.
+`src/optimized/SearchBar.tsx` fixes two independent bugs in the unoptimized version — request volume and request races:
 
-Both are in `src/utils/debounce.ts`; the React-idiomatic version is the `useDebouncedValue` hook in `src/optimized/SearchBar.tsx`. Note the second, separate fix there: an effect cleanup flag that **drops stale responses** — debouncing reduces request count, only cancellation eliminates race conditions.
+```tsx
+// src/optimized/SearchBar.tsx
+function useDebouncedValue<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer); // cancel on every change
+  }, [value, delayMs]);
+  return debounced;
+}
+// ...
+useEffect(() => {
+  let cancelled = false;
+  void searchApi(debouncedQuery).then((r) => {
+    if (!cancelled) setResults(r); // drop stale responses
+  });
+  return () => { cancelled = true; };
+}, [debouncedQuery]);
+```
 
-## 7. Measuring — never optimize blind
+Debouncing collapses a 13-character query from 13 requests to 1–2 by waiting for a pause in typing. That alone doesn't eliminate race conditions — a slow early response can still resolve *after* a fast later one — which is why the effect's own cleanup flag independently drops any response whose request is no longer current. Debounce reduces volume; cancellation guarantees correctness. Both are needed.
 
-- **Render counts**: every component in this lab wears a `↻ n` badge (`useRenderCount` → external `renderStore` → `useSyncExternalStore` in the sidebar). Green → orange → red as waste accumulates.
-- **React DevTools Profiler**: record an interaction, read the flamechart. Wide yellow bars = slow renders; gray = "did not render". Enable *"Record why each component rendered"*. Step-by-step guide in the 📊 Metrics tab.
-- **Core Web Vitals** (`web-vitals` library, live in the Metrics tab): LCP < 2.5 s, CLS < 0.1, INP < 200 ms (INP replaced FID in 2024).
-- **StrictMode caveat**: dev mode double-invokes renders, so badges show 2×. Use `npm run build && npm run preview` for true numbers.
+### 7. Measuring: render counts and Core Web Vitals
 
-## Measured results (production build, mid-range laptop — reproduce your own!)
+`monitoring/renderStore.ts` is an external store (subscribed to via `useSyncExternalStore`, same primitive as [CRUP](https://github.com/CristianSifuentes/CRUP)'s instrumentation layer) that every component increments through `useRenderCount`, surfaced live as a `↻ n` `RenderBadge` next to each component and aggregated in `MetricsSidebar`. `WebVitalsPanel.tsx` wires up the `web-vitals` package for LCP / CLS / INP in the Metrics tab, and `MetricsSection.tsx` reads `PerformanceNavigationTiming` for DOM-interactive and load-complete timings — the lab's stance throughout is that every technique should be justified by a number from these panels, not from intuition, and that dev-mode `StrictMode` double-renders mean **only production builds** (`npm run build && npm run preview`) give trustworthy counts.
 
-| Metric | 🐢 Unoptimized | ⚡ Optimized |
+## Measured Results
+
+Production build, reproduce on your own hardware — that's the point of the live Metrics panel:
+
+| Metric | Unoptimized | Optimized |
 |---|---|---|
 | Products: one keystroke in filter | ~400 expensive scores recomputed (hundreds of ms, janky) | filter only (<1 ms), scores cached |
 | Products: card renders per keystroke | 400 | only cards whose visibility changed |
@@ -121,32 +246,73 @@ Both are in `src/utils/debounce.ts`; the React-idiomatic version is the `useDebo
 | Reviews: DOM rows for 10,000 items | 10,000 | ~16 |
 | Reviews: tab open | visible freeze (hundreds of ms to seconds) | instant |
 | Search: requests for a 13-char query | 13 | 1–2 |
-| Initial JS if all code were bundled | everything upfront | 147.78 kB shell + chunks on demand |
+| Initial JS if everything were bundled | one large upfront chunk | 147.78 kB shell + chunks on demand |
 
-Numbers vary by machine — that's the point of the Live Metrics panel: measure on **your** hardware.
+## Common Pitfalls
 
-## Common pitfalls
+1. **Memoizing everything.** Each memo adds comparison cost and memory. Profile first, optimize what's measurably slow.
+2. **`React.memo` + inline callback.** The memo silently never fires — this lab's Playground toggle exists to make that failure visceral.
+3. **Inline object props** (`style={{...}}`, `options={{...}}`) — a new reference every render, the same memo-killer as inline functions.
+4. **Unstable `key`s** (`key={index}` on reorderable lists, `key={Math.random()}`) force remounts, destroying memoization *and* state.
+5. **Effects that set state unconditionally** create render loops no memoization can fix.
+6. **Measuring in dev mode.** Dev React is slower and `StrictMode` double-renders; judge performance only on production builds.
 
-1. **Memoizing everything.** Each memo adds comparison cost + memory. Profile first; optimize what's measurably slow.
-2. **`React.memo` + inline callback.** The memo silently never works. Playground toggle #2 exists to burn this into memory.
-3. **Inline object props** (`style={{...}}`, `options={{...}}`) — new reference every render, same memo-killer as inline functions.
-4. **Unstable `key`s** (e.g. `key={index}` on reorderable lists, or `key={Math.random()}`) force remounts, destroying all memoization *and* state.
-5. **Effects that set state unconditionally** → render loops that no memoization can save.
-6. **Measuring in dev mode.** Dev React is much slower and StrictMode double-renders. Judge performance only on production builds.
+## Getting Started
 
-## Self-check questions
+```bash
+npm install
+npm run dev         # development (StrictMode doubles render counts on purpose)
+npm run build        # tsc -b && vite build — see code-split chunk sizes in the output
+npm run preview      # production build — true render counts, real chunk loading
+npm run typecheck    # tsc -b --noEmit
+```
 
-1. A component wrapped in `React.memo` still re-renders every time its parent does. Name the two most likely prop culprits and the fix for each.
-2. What exactly does `useMemo` cache, and what does `useCallback` cache? Express one in terms of the other.
-3. Why does `setCart(c => [...c, id])` allow an empty `useCallback` deps array while `setCart([...cart, id])` doesn't? What bug does the second form cause with `[]` deps?
-4. Your app bundles a 300 kB chart library used only on an admin page. Which two APIs do you combine to make regular users never download it, and what does each contribute?
-5. In virtual scrolling, why is an inner spacer div with the full list height necessary? What breaks without it?
-6. When would you choose throttle over debounce for a scroll handler? Why would debounce feel broken there?
-7. Debouncing search input still allows a subtle data bug that cancellation fixes. Describe the exact sequence of events that triggers it.
-8. Your PM says "the app feels slow, add React.memo everywhere." What do you do *first*, which tool do you use, and what are two ways blanket memoization can make things *worse*?
+## Where This Fits in Modern React
 
-(Answer key reasoning is embedded in the source comments — every technique's file explains the why, the trade-off, and when *not* to use it.)
+The **React Compiler**'s automatic memoization targets exactly the failure mode in [Core Concepts §1–2](#1-reactmemo-when-it-helps-when-it-doesnt) — inferring stable references and skip-conditions so `memo`/`useMemo`/`useCallback` stop being manual, error-prone bookkeeping. It does not, however, replace the other two axes this lab covers: code splitting (what ships to the browser) and virtualization/lazy-mounting (what gets built into DOM at all) are structural decisions the compiler cannot make for you. For server state — the kind of data this lab's mock `searchApi` stands in for — **TanStack Query** subsumes the debounce-plus-cancellation pattern in `SearchBar.tsx` with built-in request deduplication, caching, and automatic staleness handling; the manual version here exists so the underlying race condition and its fix are visible before reaching for a library that hides them.
 
-## Tech stack
+## Self-Check Questions
 
-React 18 · TypeScript (strict) · Vite 5 · web-vitals · IntersectionObserver · plain CSS. No state-management or virtualization libraries — every mechanism is implemented by hand so you can read it.
+<details>
+<summary>A component wrapped in React.memo still re-renders every time its parent does. Name the two most likely prop culprits and the fix for each.</summary>
+
+Inline functions (`onClick={() => ...}`) and inline object/array literals (`style={{...}}`, `options={[...]}`) are new references on every render, so `memo`'s shallow comparison always sees "changed" props. Fix: `useCallback` for functions, `useMemo` for objects/arrays, so the reference is stable across renders when the underlying data hasn't changed.
+</details>
+
+<details>
+<summary>What exactly does useMemo cache, and what does useCallback cache?</summary>
+
+`useMemo(fn, deps)` caches the *return value* of calling `fn`. `useCallback(fn, deps)` caches the *function itself* without calling it — it is equivalent to `useMemo(() => fn, deps)`.
+</details>
+
+<details>
+<summary>Your app bundles a 300 kB chart library used only on an admin page. Which two APIs make regular users never download it?</summary>
+
+`React.lazy(() => import('./AdminChart'))` splits the chart into its own chunk at build time; `Suspense` supplies the fallback while that chunk downloads the first time an admin visits the page. Regular users, who never render `<AdminChart />`, never trigger the `import()` and never pay for the bytes.
+</details>
+
+## Further Reading / Related Repos
+
+This repository is part of a series of focused, expert-level React labs by [Cristian Sifuentes](https://github.com/CristianSifuentes):
+
+- [ACHooks](https://github.com/CristianSifuentes/ACHooks) — custom hooks & composable logic
+- [CRUP](https://github.com/CristianSifuentes/CRUP) — React 18 concurrent rendering & update prioritization
+- [POptimizationCodeSplitting-](https://github.com/CristianSifuentes/POptimizationCodeSplitting-) — performance, memoization, code splitting (this repo)
+- [RCP](https://github.com/CristianSifuentes/RCP)
+- [ILGState-](https://github.com/CristianSifuentes/ILGState-)
+- [ATypeScript](https://github.com/CristianSifuentes/ATypeScript)
+- [SAPatterns](https://github.com/CristianSifuentes/SAPatterns)
+- [tsconfig_](https://github.com/CristianSifuentes/tsconfig_)
+- [rxt-mastery_](https://github.com/CristianSifuentes/rxt-mastery_)
+- [React-State-Data-Management](https://github.com/CristianSifuentes/React-State-Data-Management)
+- [Architectural-Server-Side-Paradigms](https://github.com/CristianSifuentes/Architectural-Server-Side-Paradigms)
+- [React-Essential-2026-Skills](https://github.com/CristianSifuentes/React-Essential-2026-Skills)
+- [React-Advanced-Patterns-Performance](https://github.com/CristianSifuentes/React-Advanced-Patterns-Performance)
+- [agentReact-](https://github.com/CristianSifuentes/agentReact-)
+- [_ReactHooks](https://github.com/CristianSifuentes/_ReactHooks)
+- [_PropDrillingReact](https://github.com/CristianSifuentes/_PropDrillingReact)
+- [ReactAdvancedConceptsStudio_](https://github.com/CristianSifuentes/ReactAdvancedConceptsStudio_)
+
+## License
+
+Apache-2.0 (see [LICENSE](./LICENSE)).
